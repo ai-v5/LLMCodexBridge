@@ -44,6 +44,33 @@ def strip_tui_noise(text: str) -> str:
     return "\n".join(lines)
 
 
+def is_completion_confirmed(cleaned_output: str, marker: str, reply: str) -> bool:
+    """Return True only when an explicit `Dot·idle` appears AFTER `marker` and `reply`
+    with no subsequent `Dot·working` status."""
+    text = cleaned_output or ""
+    if not marker or not reply:
+        return False
+    m_pos = text.rfind(marker)
+    if m_pos == -1:
+        return False
+    after_marker = text[m_pos + len(marker) :]
+    # Anchor on the tail of the extracted reply so any pre-reply idle line is ignored.
+    reply_anchor = reply.splitlines()[-1].strip() if reply.splitlines() else reply.strip()
+    if reply_anchor:
+        r_pos = after_marker.rfind(reply_anchor)
+        if r_pos == -1:
+            return False
+        after_reply = after_marker[r_pos + len(reply_anchor) :]
+    else:
+        return False
+    compact = re.sub(r"\s+", "", after_reply)
+    idle_pos = compact.rfind("Dot·idle")
+    if idle_pos == -1:
+        return False
+    working_pos = compact.rfind("Dot·working")
+    return idle_pos > working_pos
+
+
 def extract_latest_dot_reply(cleaned_output: str, marker: str = "") -> str:
     """Extract only the Dot reply strictly following `marker` (fail-closed if missing)."""
     text = cleaned_output or ""
@@ -296,9 +323,7 @@ def run_tui_dot(
             cur_reply = extract_latest_dot_reply(cur_clean, marker=nonce)
             if cur_reply:
                 saw_dot = True
-            tail = cur_clean[-400:].replace(" ", "")
-            is_working = "Dot·working" in tail
-            saw_idle = ("Dot·idle" in tail) and not is_working
+            saw_idle = is_completion_confirmed(cur_clean, nonce, cur_reply)
             if saw_dot and saw_idle and cur_reply == last_reply:
                 if stable_since is None:
                     stable_since = time.monotonic()
