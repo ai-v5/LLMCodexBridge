@@ -22,6 +22,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -68,11 +69,29 @@ ROLE_PROMPTS: dict[str, str] = {
 }
 
 TRANSIENT_ERROR_PATTERNS = (
-    re.compile(r"(?i)connection reset|broken pipe|unexpected eof|eof occurred|tls handshake|ssl"),
-    re.compile(r"(?i)proxy error|tunnel connection failed|failed to connect|timed out|timeout"),
-    re.compile(r"(?i)\b(429|502|503|504)\b|bad gateway|service unavailable|gateway timeout|rate limit"),
-    re.compile(r"(?i)stream disconnected|reconnecting|network error|temporarily unavailable"),
+    re.compile(r"(?i)connection reset|broken pipe|unexpected eof|eof occurred|tls handshake (?:failed|error|timeout)|ssl (?:error|handshake failed)"),
+    re.compile(r"(?i)proxy error|tunnel connection failed|failed to connect|timed out|etimedout"),
+    re.compile(
+        r"(?i)\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+)(?:429|500|502|503|504)\b"
+        r"|bad gateway|service unavailable|gateway timeout|internal server error|\brate limit(?:ed| exceeded)\b"
+    ),
+    re.compile(r"(?i)stream disconnected|stream closed|reconnecting\.\.\.|network error|network is unreachable|temporarily unavailable"),
+    re.compile(
+        r"(?i)\b(?:enotfound|econnrefused|econnreset|ehostunreach)\b"
+        r"|dns\s+(?:lookup\s+failed|error|resolution\s+failed|failure)|failed to resolve"
+        r"|websocket\s+(?:error|closed|disconnected|handshake\s+failed|timeout)"
+        r"|http/?2\s+(?:error|stream\s+(?:error|reset|closed)|goaway|rst_stream)|empty reply|connection aborted"
+    ),
 )
+
+
+def compute_backoff_s(attempt: int, *, base_s: float = 5.0, max_s: float = 30.0, jitter: bool = True) -> float:
+    """Bounded exponential backoff with optional small positive jitter."""
+    exp = max(0, attempt - 1)
+    delay = min(max_s, base_s * (2 ** exp))
+    if jitter:
+        delay = min(max_s, delay + random.uniform(0.0, min(2.0, delay * 0.25)))
+    return round(delay, 2)
 
 
 def is_transient_error(stderr_text: str, stdout_text: str = "") -> bool:
@@ -486,6 +505,11 @@ def main(argv: list[str] | None = None) -> int:
                     "Your previous turn exited cleanly without writing a final response. "
                     "Preserve all read-only constraints and output the complete final deliverable now."
                 )
+            elif retry_reason == "invalid_schema":
+                leg_prompt = (
+                    "Your previous turn output was truncated or did not satisfy the required JSON schema. "
+                    "Preserve all read-only constraints and output ONLY the complete, valid JSON matching the schema."
+                )
             elif retry_reason == "transient_net":
                 leg_prompt = (
                     "Your previous turn was interrupted by a transient network/proxy disconnect. "
@@ -524,6 +548,14 @@ def main(argv: list[str] | None = None) -> int:
             timed_out = False
 
             if proc_rc == 0 and last_msg_path.is_file() and last_msg_path.stat().st_size > 0:
+                if args.output_schema:
+                    raw_text = redact(last_msg_path.read_text(encoding="utf-8", errors="replace")).replace("\r\n", "\n")
+                    ok_s, _ = validate_json_output_if_schema(raw_text, args.output_schema)
+                    if not ok_s and thread_id and resumes_used < args.auto_resume:
+                        resumes_used += 1
+                        retry_reason = "invalid_schema"
+                        leg_idx += 1
+                        continue
                 break
 
             if proc_rc == 0:
@@ -535,11 +567,14 @@ def main(argv: list[str] | None = None) -> int:
                 break
 
             if net_retries_used < args.net_retries and is_transient_error(last_stderr, last_stdout):
-                net_retries_used += 1
-                retry_reason = "transient_net"
-                leg_idx += 1
-                time.sleep(min(10, 2 * net_retries_used))
-                continue
+                delay = compute_backoff_s(net_retries_used + 1)
+                rem_after = args.total_timeout - (time.monotonic() - t0_all)
+                if rem_after > delay + 5:
+                    net_retries_used += 1
+                    retry_reason = "transient_net"
+                    leg_idx += 1
+                    time.sleep(delay)
+                    continue
             break
 
         except subprocess.TimeoutExpired as exc:
@@ -556,11 +591,23 @@ def main(argv: list[str] | None = None) -> int:
             last_stderr = err_chunk
             total_tool_calls += count_tool_calls(out_chunk)
             timed_out = True
-            if resumes_used >= args.auto_resume or not thread_id:
+            if thread_id:
+                if resumes_used >= args.auto_resume:
+                    break
+                resumes_used += 1
+                retry_reason = "timeout"
+                leg_idx += 1
+            elif net_retries_used < args.net_retries:
+                delay = compute_backoff_s(net_retries_used + 1)
+                rem_after = args.total_timeout - (time.monotonic() - t0_all)
+                if rem_after <= delay + 5:
+                    break
+                net_retries_used += 1
+                retry_reason = "transient_net"
+                leg_idx += 1
+                time.sleep(delay)
+            else:
                 break
-            resumes_used += 1
-            retry_reason = "timeout"
-            leg_idx += 1
 
     elapsed = time.monotonic() - t0_all
     if cum_in_tokens > 0 or cum_out_tokens > 0:

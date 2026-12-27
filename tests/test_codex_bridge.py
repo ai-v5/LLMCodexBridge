@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
+from llm_codex_bridge import codex_runner
 from llm_codex_bridge.codex_runner import (
     ROLE_PROMPTS,
     build_exec_cmd,
     build_resume_cmd,
+    compute_backoff_s,
     count_tool_calls,
     extract_thread_id,
     is_transient_error,
@@ -98,7 +102,134 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertEqual(count_tool_calls(jsonl), 1)
         self.assertEqual(parse_leg_tokens("", jsonl), (12, 34, None))
         self.assertTrue(is_transient_error("HTTP 502 bad gateway"))
+        self.assertTrue(is_transient_error("DNS failed to resolve host"))
+        self.assertTrue(is_transient_error("ECONNRESET on websocket stream"))
+        self.assertTrue(is_transient_error("HTTP 500 internal server error"))
+        self.assertTrue(is_transient_error("websocket closed unexpectedly"))
+        self.assertTrue(is_transient_error("http2 stream error"))
+        self.assertFalse(is_transient_error("websocket handshake completed\nsyntax error"))
+        self.assertFalse(is_transient_error("DNS lookup succeeded\npermission denied"))
+        self.assertFalse(is_transient_error("HTTP/2 stream initialized\ninvalid argument"))
+        self.assertFalse(is_transient_error("rate limit configuration loaded"))
+        self.assertFalse(is_transient_error("rate limiting disabled"))
+        self.assertTrue(is_transient_error("HTTP error: rate limit exceeded"))
+        self.assertFalse(is_transient_error("unsupported websocket configuration"))
+        self.assertFalse(is_transient_error("processed 500 items successfully"))
         self.assertFalse(is_transient_error("syntax error in prompt"))
+
+    def test_compute_backoff_exponential_and_capped(self) -> None:
+        self.assertEqual(compute_backoff_s(1, base_s=5.0, max_s=30.0, jitter=False), 5.0)
+        self.assertEqual(compute_backoff_s(2, base_s=5.0, max_s=30.0, jitter=False), 10.0)
+        self.assertEqual(compute_backoff_s(3, base_s=5.0, max_s=30.0, jitter=False), 20.0)
+        self.assertEqual(compute_backoff_s(4, base_s=5.0, max_s=30.0, jitter=False), 30.0)
+        val = compute_backoff_s(4, base_s=5.0, max_s=30.0, jitter=True)
+        self.assertLessEqual(val, 30.0)
+
+    def test_pre_thread_timeout_retries_with_fresh_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "out.md"
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if len(calls) == 1:
+                    raise subprocess.TimeoutExpired(cmd=cmd, timeout=1, output="", stderr="")
+                raw_path = Path(cmd[cmd.index("-o") + 1])
+                raw_path.write_text("recovered response", encoding="utf-8")
+                return MagicMock(
+                    returncode=0,
+                    stdout=json.dumps({"type": "thread.started", "thread_id": "t-ok"}),
+                    stderr="",
+                )
+
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+                patch.object(codex_runner.time, "sleep"),
+            ):
+                rc = codex_runner.main([
+                    "--prompt", "hi",
+                    "--output", str(out_file),
+                    "--net-retries", "1",
+                    "--auto-resume", "1",
+                    "--timeout", "30",
+                    "--total-timeout", "120",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("resume", calls[1])
+            self.assertEqual(out_file.read_text(encoding="utf-8"), "recovered response")
+            meta = json.loads(out_file.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["net_retries_used"], 1)
+
+    def test_pre_thread_timeout_does_not_count_retry_when_budget_exhausted(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "out.md"
+            calls = 0
+
+            def fake_run(cmd, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=1, output="", stderr="")
+
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+                patch.object(codex_runner, "compute_backoff_s", return_value=10.0),
+            ):
+                rc = codex_runner.main([
+                    "--prompt", "hi",
+                    "--output", str(out_file),
+                    "--net-retries", "2",
+                    "--auto-resume", "0",
+                    "--timeout", "6",
+                    "--total-timeout", "8",
+                ])
+            self.assertEqual(rc, 124)
+            self.assertEqual(calls, 1)
+            meta = json.loads(out_file.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["net_retries_used"], 0)
+
+    def test_invalid_schema_triggers_auto_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "verdict.json"
+            schema_file = Path(td) / "schema.json"
+            schema_file.write_text(json.dumps({"required": ["verdict", "summary"]}), encoding="utf-8")
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                raw_path = Path(cmd[cmd.index("-o") + 1])
+                if len(calls) == 1:
+                    raw_path.write_text('{"verdict": "PASS"', encoding="utf-8")
+                    return MagicMock(
+                        returncode=0,
+                        stdout=json.dumps({"type": "thread.started", "thread_id": "t-json"}),
+                        stderr="",
+                    )
+                raw_path.write_text('{"verdict": "PASS", "summary": "complete"}', encoding="utf-8")
+                return MagicMock(returncode=0, stdout="", stderr="")
+
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+            ):
+                rc = codex_runner.main([
+                    "--prompt", "audit",
+                    "--output", str(out_file),
+                    "--output-schema", str(schema_file),
+                    "--auto-resume", "1",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("resume", calls[1])
+            self.assertIn("t-json", calls[1])
+            meta = json.loads(out_file.with_suffix(".json.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["resumes_used"], 1)
+            self.assertTrue(meta["schema_valid"])
 
     def test_validate_json_output_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:
