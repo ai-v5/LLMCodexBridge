@@ -45,7 +45,18 @@ As of `codex-cli 0.180.0-alpha.5.1`:
 | **Email (Dot dedicated address)** | Yes (async) | Low | Simple SMTP/IMAP queue |
 | **Slack / Teams** | Yes | Low | Official Dot channel, **but Slack is unavailable/restricted in mainland China / HK / Macau** |
 | **Browser / desktop UI automation** | Fragile | High | Breaks on UI updates; session/auth/CAPTCHA prompts require manual handling |
-| **`codex --enable tui_dots` (`/dot`)** | Interactive only | Experimental | Under development; not exposed in `codex exec` |
+| **`codex --enable tui_dots` (`/dot`)** | Interactive only | Experimental | Works manually without tunnels; see notes below |
+
+## Practical Notes for Interactive `tui_dots` (`/dot`)
+
+Verified locally on `codex-cli 0.180.0-alpha.5.1` (Windows):
+1. Packaged builds may require `--no-daemon` to avoid background-server package errors:
+   ```powershell
+   codex --no-daemon --enable tui_dots
+   ```
+2. Wait until the coding thread finishes starting before submitting `/dot` (otherwise the TUI displays `Wait for the coding thread to start, then use /dot.`).
+3. First entry into a new directory prompts `Trust this folder?`.
+4. Best suited for manual interactive chatting; scripted ConPTY driving is brittle compared to `uezo/dots-bridge` (MCP Events) or GitHub Issue/PR relays.
 
 ## Upstream Attribution
 
