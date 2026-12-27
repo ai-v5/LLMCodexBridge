@@ -38,6 +38,18 @@ class SanitizeTests(unittest.TestCase):
         self.assertNotIn(hdr, out)
         self.assertIn("before", out)
         self.assertIn("after", out)
+        # Truncated PEM without END footer must also redact remaining body
+        trunc = f"before\n{hdr}\n{body}\nmore-secret-line"
+        out_t = redact(trunc)
+        self.assertNotIn(body, out_t)
+        self.assertNotIn("more-secret-line", out_t)
+        self.assertIn("before", out_t)
+
+    def test_redacts_short_password_and_special_chars(self) -> None:
+        sample = '{"password": "a!b$c"}'
+        out = redact(sample)
+        self.assertNotIn("a!b$c", out)
+        self.assertIn(REDACTED, out)
 
     def test_redact_obj_recursive(self) -> None:
         nested = {

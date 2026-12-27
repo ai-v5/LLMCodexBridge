@@ -21,6 +21,7 @@ import os
 import re
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from .codex_runner import atomic_write_text, discover_codex_exe
@@ -44,18 +45,27 @@ def strip_tui_noise(text: str) -> str:
 
 
 def extract_latest_dot_reply(cleaned_output: str, marker: str = "") -> str:
-    """Extract only the latest Dot reply occurring after `marker` (if supplied)."""
+    """Extract only the Dot reply strictly following `marker` (fail-closed if missing)."""
     text = cleaned_output or ""
-    if marker:
-        pos = text.rfind(marker)
-        if pos != -1:
-            text = text[pos + len(marker) :]
+    if not marker:
+        return ""
+    # Locate marker allowing TUI line-wraps between characters/words
+    compact_marker = re.sub(r"\s+", "", marker)
+    pos = text.rfind(marker)
+    if pos != -1:
+        text = text[pos + len(marker) :]
+    else:
+        # Build a whitespace-tolerant regex for wrapped terminal text
+        flex = r"\s*".join(re.escape(ch) for ch in compact_marker)
+        m_list = list(re.finditer(flex, text))
+        if not m_list:
+            return ""
+        text = text[m_list[-1].end() :]
     matches = list(_DOT_LINE_RE.finditer(text))
     if not matches:
         return ""
     start = matches[-1].start()
     tail = text[start:]
-    # Trim trailing TUI composer/status bar
     cut_markers = ("───", "idle ·", "Dot · working", "› Ask Codex", "ctrl+/ to switch")
     out_lines: list[str] = []
     for ln in tail.splitlines():
@@ -264,8 +274,10 @@ def run_tui_dot(
         with lock:
             send_mark = len(chunks)
 
-        # Unique marker avoids accidentally matching prior replies
-        marker_text = prompt.replace("\r\n", " ").replace("\n", " ").strip()
+        # Unique per-call nonce marker guarantees we never return a stale/prior Dot message
+        nonce = f"dot-req-{uuid.uuid4().hex[:8]}"
+        body_text = prompt.replace("\r\n", " ").replace("\n", " ").strip()
+        marker_text = f"[{nonce}] {body_text}"
         send(marker_text.encode("utf-8"))
         time.sleep(1.5)
         send(b"\r")
@@ -274,36 +286,40 @@ def run_tui_dot(
         last_len = 0
         stable_since: float | None = None
         saw_dot = False
-        anchor = marker_text[:28].replace(" ", "")
+        settled = False
         while time.monotonic() - t0 < float(wait_seconds):
             time.sleep(3.0)
             with lock:
                 cur_raw = b"".join(chunks[send_mark:]).decode("utf-8", errors="replace")
             cur_clean = strip_tui_noise(cur_raw)
-            compact = cur_clean.replace(" ", "").replace("\n", "")
-            if anchor and anchor in compact and re.search(r"\d{2}:\d{2}\s+dot\s*│", cur_clean):
-                saw_dot = True
-            if saw_dot and len(cur_raw) == last_len:
+            if nonce in cur_clean:
+                after_nonce = cur_clean[cur_clean.rfind(nonce) + len(nonce) :]
+                if re.search(r"\d{2}:\d{2}\s+dot\s*│", after_nonce):
+                    saw_dot = True
+            working = "Dot · working" in cur_clean[-400:] or "Dot·working" in cur_clean[-400:]
+            if saw_dot and not working and len(cur_raw) == last_len:
                 if stable_since is None:
                     stable_since = time.monotonic()
                 elif time.monotonic() - stable_since >= float(settle_seconds):
+                    settled = True
                     break
             else:
                 last_len = len(cur_raw)
                 stable_since = None
 
         final_clean = get_clean(send_mark)
-        reply = extract_latest_dot_reply(final_clean, marker=marker_text[:24])
+        reply = extract_latest_dot_reply(final_clean, marker=nonce)
         elapsed = round(time.monotonic() - t0, 1)
-        if not saw_dot or not reply:
+        if not settled or not saw_dot or not reply:
             return 124, {
                 "status": "TIMEOUT",
                 "elapsed_s": elapsed,
-                "error": "timed out waiting for a new Dot reply",
+                "error": "timed out before Dot reply settled for this request nonce",
             }
         return 0, {
             "status": "OK",
             "elapsed_s": elapsed,
+            "nonce": nonce,
             "reply": reply,
         }
     finally:

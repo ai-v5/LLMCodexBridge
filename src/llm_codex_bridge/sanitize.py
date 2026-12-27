@@ -15,11 +15,11 @@ _SENSITIVE_KEY_RE = re.compile(
 )
 
 SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
-    # Full PEM private key blocks (and truncated headers)
+    # Full PEM private key blocks, and truncated PEM blocks through end of text
     re.compile(
         r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
     ),
-    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\n]*"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*$"),
     # Well-known token prefixes
     re.compile(r"gh[pousr]_[A-Za-z0-9_]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
@@ -27,14 +27,14 @@ SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"xox[baprs]-[A-Za-z0-9\-]{10,}"),
     re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\b"),
     re.compile(r"(?i)\b(authorization\s*:\s*)?bearer\s+[A-Za-z0-9_\-\.=+/]{16,}"),
-    # Quoted JSON / TOML / YAML style key-value pairs (handles optional prefix like DOTS_BRIDGE_API_KEY)
+    # Quoted JSON / TOML / YAML style key-value pairs (handles special chars inside quotes)
     re.compile(
         r"(?i)(?:^|[^A-Za-z0-9])['\"]?(?:[A-Za-z0-9_]*_)?("
         r"cookie|set-cookie|authorization|api[_-]?key|access[_-]?token|"
         r"refresh[_-]?token|auth[_-]?token|session[_-]?token|owner[_-]?key|"
         r"storage[_-]?key|webhook[_-]?secret|signing[_-]?secret|password|passwd|"
         r"client[_-]?secret|secret[_-]?key|private[_-]?key)['\"]?\s*[:=]\s*"
-        r"['\"]?[A-Za-z0-9_\-\.=;/+%]{10,}['\"]?"
+        r"(?:'[^'\r\n]{4,}'|\"[^\"\r\n]{4,}\"|[A-Za-z0-9_\-\.=;/+%!@#$^&*~]{6,})"
     ),
 )
 

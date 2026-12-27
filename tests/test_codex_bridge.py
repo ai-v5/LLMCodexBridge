@@ -116,6 +116,9 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertFalse(is_transient_error("unsupported websocket configuration"))
         self.assertFalse(is_transient_error("processed 500 items successfully"))
         self.assertFalse(is_transient_error("syntax error in prompt"))
+        self.assertFalse(codex_runner.is_definitive_pre_send_error("HTTP 429 rate limit exceeded"))
+        self.assertFalse(codex_runner.is_definitive_pre_send_error("TLS handshake failed"))
+        self.assertTrue(codex_runner.is_definitive_pre_send_error("ECONNREFUSED"))
 
     def test_compute_backoff_exponential_and_capped(self) -> None:
         self.assertEqual(compute_backoff_s(1, base_s=5.0, max_s=30.0, jitter=False), 5.0)

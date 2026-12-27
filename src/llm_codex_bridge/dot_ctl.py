@@ -274,6 +274,9 @@ def _http_json(
         headers["Authorization"] = f"Bearer {api_key}"
 
     effective_proxy = None if _is_loopback(url) else proxy
+    parsed_url = urllib.parse.urlsplit(url)
+    if api_key and parsed_url.scheme.lower() == "http" and not _is_loopback(url):
+        return 0, {"error": "refusing to send Bearer token over non-loopback HTTP"}, 0
     opener = _build_opener(effective_proxy)
     retries_used = 0
     deadline = time.monotonic() + (total_timeout if total_timeout is not None else max(timeout, 1) * (net_retries + 1))

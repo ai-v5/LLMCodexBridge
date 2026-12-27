@@ -32,7 +32,7 @@ import uuid
 from pathlib import Path
 
 from .proxy import detect_proxy
-from .sanitize import redact, sanitize_proxy_url
+from .sanitize import redact, redact_obj, sanitize_proxy_url
 
 ROLE_PROMPTS: dict[str, str] = {
     "general": (
@@ -103,14 +103,12 @@ def is_transient_error(stderr_text: str, stdout_text: str = "") -> bool:
 
 
 def is_definitive_pre_send_error(stderr_text: str, stdout_text: str = "") -> bool:
-    """Return True only when a failure clearly happened before server acceptance."""
+    """Return True only for transport errors occurring strictly before TCP connect/HTTP send."""
     blob = f"{stderr_text or ''}\n{stdout_text or ''}"[-4000:]
     if not blob.strip():
         return False
     pre_send_patterns = (
         re.compile(r"(?i)\b(?:enotfound|econnrefused|ehostunreach)\b|dns\s+(?:lookup\s+failed|error|resolution\s+failed|failure)|failed to resolve"),
-        re.compile(r"(?i)proxy error|tunnel connection failed|failed to connect|tls handshake (?:failed|error|timeout)|ssl (?:error|handshake failed)"),
-        re.compile(r"(?i)\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+)429\b|\brate limit(?:ed| exceeded)\b"),
     )
     return any(p.search(blob) for p in pre_send_patterns)
 
@@ -332,6 +330,17 @@ def validate_json_output_if_schema(content: str, schema_path: str) -> tuple[bool
     return _validate_node(parsed, schema, "$")
 
 
+def _redact_output_text(text: str) -> str:
+    """Redact credentials recursively when output is valid JSON, otherwise via regex."""
+    normalized = (text or "").replace("\r\n", "\n")
+    stripped = normalized.strip()
+    if stripped and stripped[0] in "{[":
+        try:
+            parsed = json.loads(stripped)
+            return json.dumps(redact_obj(parsed), ensure_ascii=False)
+        except Exception:
+            pass
+    return redact(normalized)
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
     tmp.write_bytes(data)
@@ -683,7 +692,7 @@ def main(argv: list[str] | None = None) -> int:
 
             if proc_rc == 0 and last_msg_path.is_file() and last_msg_path.stat().st_size > 0:
                 if args.output_schema:
-                    raw_text = redact(last_msg_path.read_text(encoding="utf-8", errors="replace")).replace("\r\n", "\n")
+                    raw_text = _redact_output_text(last_msg_path.read_text(encoding="utf-8", errors="replace"))
                     ok_s, _ = validate_json_output_if_schema(raw_text, args.output_schema)
                     if not ok_s and thread_id and resumes_used < args.auto_resume:
                         resumes_used += 1
@@ -761,7 +770,7 @@ def main(argv: list[str] | None = None) -> int:
 
       content = ""
       if not timed_out and last_msg_path.is_file():
-          content = redact(last_msg_path.read_text(encoding="utf-8", errors="replace")).replace("\r\n", "\n")
+          content = _redact_output_text(last_msg_path.read_text(encoding="utf-8", errors="replace"))
       content_bytes = content.encode("utf-8") if content else b""
 
       schema_ok, schema_err = (True, "")

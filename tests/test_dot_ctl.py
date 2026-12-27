@@ -406,6 +406,18 @@ class DotCtlTests(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError):
             h.redirect_request(req, None, 302, "Found", {}, "http://api.example/v1/chat")
 
+    def test_refuses_bearer_token_over_non_loopback_http(self) -> None:
+        status, data, retries = dot_ctl._http_json(
+            "POST",
+            "http://remote.example/v1/chat/completions",
+            payload={"messages": []},
+            api_key="dummy-key",
+            net_retries=2,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(retries, 0)
+        self.assertIn("non-loopback HTTP", str(data.get("error", "")))
+
 
 if __name__ == "__main__":
     unittest.main()

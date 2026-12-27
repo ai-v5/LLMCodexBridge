@@ -25,6 +25,14 @@ class TuiDotTests(unittest.TestCase):
         self.assertNotIn("old private", reply)
         self.assertNotIn("idle ·", reply)
 
+    def test_extract_latest_dot_reply_fails_closed_when_marker_missing(self) -> None:
+        screen = "\n".join([
+            "    14:00 you │ old question",
+            "    14:01 dot │ old answer",
+        ])
+        self.assertEqual(extract_latest_dot_reply(screen, marker="dot-req-deadbeef"), "")
+        self.assertEqual(extract_latest_dot_reply(screen, marker=""), "")
+
 
 if __name__ == "__main__":
     unittest.main()
