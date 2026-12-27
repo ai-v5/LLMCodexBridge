@@ -54,7 +54,20 @@ python skills/codex-dot-bridge/scripts/dot_ctl.py chat \
   --output ./dot-reply.json
 ```
 
-Automatically bypasses the proxy for loopback URLs (`127.0.0.1` / `localhost`), uses the detected or `--proxy` proxy for remote HTTPS URLs, and redacts credential patterns from responses before writing or printing.
+Automatically bypasses the proxy for strict loopback hosts (`127.0.0.1` / `localhost` / `::1`) using an explicit empty `ProxyHandler({})`, blocks unsafe cross-origin redirects carrying `Authorization`, enforces `--total-timeout`, defaults `--net-retries` to `0`, and recursively redacts credential patterns from responses.
+
+### 5. Experimental Zero-Tunnel Fallback (`tui_dot.py`, Windows ConPTY)
+
+When `uezo/dots-bridge` and a public HTTPS tunnel are not yet configured, Windows users already signed into Codex CLI can invoke `/dot` interactively through ConPTY:
+
+```bash
+python skills/codex-dot-bridge/scripts/tui_dot.py \
+  --workdir . \
+  --prompt "Do a brief read-only review of https://github.com/ai-v5/LLMCodexBridge" \
+  --output ./dot-reply.md
+```
+
+Only captures and redacts the new `dot │` reply emitted after sending the prompt (never echoes unrelated prior conversation history). Treat this as an experimental fallback; prefer `uezo/dots-bridge` (MCP Events) for durable automation.
 
 ## Upstream `uezo/dots-bridge` Setup Summary
 

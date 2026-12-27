@@ -26,12 +26,13 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
 
 from .proxy import detect_proxy
-from .sanitize import redact
+from .sanitize import redact, sanitize_proxy_url
 
 ROLE_PROMPTS: dict[str, str] = {
     "general": (
@@ -99,6 +100,83 @@ def is_transient_error(stderr_text: str, stdout_text: str = "") -> bool:
     if not blob.strip():
         return False
     return any(p.search(blob) for p in TRANSIENT_ERROR_PATTERNS)
+
+
+def is_definitive_pre_send_error(stderr_text: str, stdout_text: str = "") -> bool:
+    """Return True only when a failure clearly happened before server acceptance."""
+    blob = f"{stderr_text or ''}\n{stdout_text or ''}"[-4000:]
+    if not blob.strip():
+        return False
+    pre_send_patterns = (
+        re.compile(r"(?i)\b(?:enotfound|econnrefused|ehostunreach)\b|dns\s+(?:lookup\s+failed|error|resolution\s+failed|failure)|failed to resolve"),
+        re.compile(r"(?i)proxy error|tunnel connection failed|failed to connect|tls handshake (?:failed|error|timeout)|ssl (?:error|handshake failed)"),
+        re.compile(r"(?i)\b(?:http(?:/\d(?:\.\d)?)?\s+|status(?:\s+code)?[\s:=]+)429\b|\brate limit(?:ed| exceeded)\b"),
+    )
+    return any(p.search(blob) for p in pre_send_patterns)
+
+
+def parse_retry_after_s(text: str, *, max_s: float = 30.0) -> float | None:
+    """Extract numeric Retry-After delay in seconds if present in error output."""
+    m = re.search(r"(?i)\bretry[- ]after\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", text or "")
+    if not m:
+        return None
+    try:
+        return min(max_s, max(0.5, float(m.group(1))))
+    except ValueError:
+        return None
+
+
+def _kill_process_tree(pid: int) -> None:
+    """Best-effort cleanup of child process tree after timeout."""
+    if pid <= 0:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+            )
+        else:
+            os.kill(pid, 9)
+    except Exception:
+        pass
+
+
+def _run_subprocess_with_cleanup(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    input_text: str,
+    timeout: int,
+) -> subprocess.CompletedProcess[str]:
+    """Run subprocess with explicit process-tree termination on TimeoutExpired."""
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    try:
+        out, err = proc.communicate(input=input_text, timeout=timeout)
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+    except subprocess.TimeoutExpired as exc:
+        _kill_process_tree(proc.pid)
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            out, err = proc.communicate(timeout=5)
+        except Exception:
+            out, err = "", ""
+        exc.stdout = out
+        exc.stderr = err
+        raise
 
 
 def discover_codex_exe() -> str:
@@ -193,7 +271,52 @@ def count_tool_calls(jsonl_text: str) -> int:
     return count
 
 
+def _validate_node(value: object, schema: dict[str, object], path: str = "$") -> tuple[bool, str]:
+    stype = schema.get("type")
+    if isinstance(stype, str):
+        ok_type = (
+            (stype == "object" and isinstance(value, dict))
+            or (stype == "array" and isinstance(value, list))
+            or (stype == "string" and isinstance(value, str))
+            or (stype == "boolean" and isinstance(value, bool))
+            or (stype == "integer" and isinstance(value, int) and not isinstance(value, bool))
+            or (stype == "number" and isinstance(value, (int, float)) and not isinstance(value, bool))
+            or (stype == "null" and value is None)
+        )
+        if not ok_type:
+            return False, f"{path}: expected type {stype}"
+    if "enum" in schema and isinstance(schema["enum"], list):
+        if value not in schema["enum"]:
+            return False, f"{path}: value not in enum {schema['enum']}"
+    if isinstance(value, dict):
+        req = schema.get("required")
+        if isinstance(req, list):
+            missing = [k for k in req if k not in value]
+            if missing:
+                return False, f"{path}: missing required keys: {missing}"
+        props = schema.get("properties")
+        if schema.get("additionalProperties") is False and isinstance(props, dict):
+            extra = [k for k in value.keys() if k not in props]
+            if extra:
+                return False, f"{path}: unexpected keys: {extra}"
+        if isinstance(props, dict):
+            for k, sub in props.items():
+                if k in value and isinstance(sub, dict):
+                    ok, err = _validate_node(value[k], sub, f"{path}.{k}")
+                    if not ok:
+                        return False, err
+    if isinstance(value, list) and isinstance(schema.get("items"), dict):
+        item_schema = schema["items"]
+        assert isinstance(item_schema, dict)
+        for idx, elem in enumerate(value):
+            ok, err = _validate_node(elem, item_schema, f"{path}[{idx}]")
+            if not ok:
+                return False, err
+    return True, ""
+
+
 def validate_json_output_if_schema(content: str, schema_path: str) -> tuple[bool, str]:
+    """Fail-closed zero-dependency JSON Schema subset validator."""
     if not schema_path:
         return True, ""
     try:
@@ -202,14 +325,11 @@ def validate_json_output_if_schema(content: str, schema_path: str) -> tuple[bool
         return False, f"output is not valid JSON for --output-schema: {exc}"
     try:
         schema = json.loads(Path(schema_path).read_text(encoding="utf-8"))
-        req = schema.get("required") if isinstance(schema, dict) else None
-        if isinstance(req, list) and isinstance(parsed, dict):
-            missing = [k for k in req if k not in parsed]
-            if missing:
-                return False, f"output JSON missing required schema keys: {missing}"
-    except Exception:
-        pass
-    return True, ""
+    except Exception as exc:
+        return False, f"failed to load --output-schema file: {exc}"
+    if not isinstance(schema, dict):
+        return False, "--output-schema root must be a JSON object"
+    return _validate_node(parsed, schema, "$")
 
 
 def atomic_write_bytes(path: Path, data: bytes) -> None:
@@ -234,10 +354,15 @@ def build_exec_cmd(
     no_subagents: bool,
     ephemeral: bool,
     allow_read_tools: bool,
+    unsafe_bypass_sandbox: bool = False,
     schema_abs: str,
     workdir: str | None,
 ) -> list[str]:
-    """Build command list for initial `codex exec`."""
+    """Build command list for initial `codex exec`.
+
+    Keeps `--sandbox read-only` even when `--allow-read-tools` is enabled;
+    bypassing the sandbox requires explicit `unsafe_bypass_sandbox=True`.
+    """
     cmd = [codex, "exec"]
     if ignore_user_config:
         cmd.append("--ignore-user-config")
@@ -247,12 +372,11 @@ def build_exec_cmd(
         cmd.append("--no-subagents")
     if ephemeral:
         cmd.append("--ephemeral")
-    cmd.extend([
-        "--skip-git-repo-check",
-        "--dangerously-bypass-approvals-and-sandbox" if allow_read_tools else "--sandbox",
-    ])
-    if not allow_read_tools:
-        cmd.append("read-only")
+    cmd.append("--skip-git-repo-check")
+    if unsafe_bypass_sandbox:
+        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+    else:
+        cmd.extend(["--sandbox", "read-only"])
     cmd.extend([
         "--json",
         "-m",
@@ -282,6 +406,7 @@ def build_resume_cmd(
     service_tier: str,
     ignore_user_config: bool,
     allow_read_tools: bool,
+    unsafe_bypass_sandbox: bool = False,
     schema_abs: str,
 ) -> list[str]:
     """Build command list for `codex exec resume <thread_id>`.
@@ -294,7 +419,7 @@ def build_resume_cmd(
         cmd.append("--ignore-user-config")
     if service_tier:
         cmd.extend(["-c", f'service_tier="{service_tier}"'])
-    if allow_read_tools:
+    if unsafe_bypass_sandbox:
         cmd.append("--dangerously-bypass-approvals-and-sandbox")
     if schema_abs:
         cmd.extend(["--output-schema", schema_abs])
@@ -333,7 +458,7 @@ def run_doctor(explicit_proxy: str | None) -> int:
     except Exception as exc:
         info["status"] = "ERROR"
         info["error"] = str(exc)
-    info["proxy"] = explicit_proxy or detect_proxy() or "none"
+    info["proxy"] = sanitize_proxy_url(explicit_proxy or detect_proxy())
     info["defaults"] = {
         "model": "gpt-6.3-astra",
         "effort": "high",
@@ -372,7 +497,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--resume-thread", default="", help="Optional explicit thread_id to resume directly (never uses --last)")
     ap.add_argument("--service-tier", default="fast", help="Service tier on BOTH exec and resume (default: fast; pass '' to omit)")
     ap.add_argument("--use-user-config", action="store_true", help="Load $CODEX_HOME/config.toml instead of passing --ignore-user-config")
-    ap.add_argument("--allow-read-tools", action="store_true", help="Allow Codex to read local files (for file-pointer prompts)")
+    ap.add_argument("--allow-read-tools", action="store_true", help="Allow Codex to read local files inside --sandbox read-only")
+    ap.add_argument("--unsafe-bypass-sandbox", action="store_true", help="Explicitly pass --dangerously-bypass-approvals-and-sandbox (NOT enabled by --allow-read-tools)")
+    ap.add_argument("--retry-ambiguous-timeout", action="store_true", help="Allow re-running fresh exec on pre-thread_id timeout (may duplicate accepted work)")
     ap.add_argument("--allow-codex-memories", action="store_true", help="Allow Codex to read saved memories (default passes --no-read-memories)")
     ap.add_argument("--allow-codex-subagents", action="store_true", help="Allow Codex to spawn subagents (default passes --no-subagents)")
     ap.add_argument("--ephemeral", action="store_true", help="Disable session persistence (disables resume)")
@@ -449,7 +576,15 @@ def main(argv: list[str] | None = None) -> int:
     timed_out = False
     retry_reason = "initial"
     raw_files: list[Path] = []
-    last_msg_path = out_path.with_suffix(out_path.suffix + ".attempt0.raw")
+    raw_dir_obj: tempfile.TemporaryDirectory[str] | None = None
+    if args.keep_raw:
+        raw_dir = out_path.parent / f".codex-raw-{call_id[:12]}"
+        raw_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        raw_dir_obj = tempfile.TemporaryDirectory(prefix=f"codex-{call_id[:12]}-")
+        raw_dir = Path(raw_dir_obj.name)
+
+    last_msg_path = raw_dir / "attempt0.raw"
     tier = (args.service_tier or "").strip()
 
     cum_in_tokens = 0
@@ -457,13 +592,14 @@ def main(argv: list[str] | None = None) -> int:
     total_tool_calls = 0
     fallback_token_str: str | None = None
 
-    while True:
+    try:
+      while True:
         rem_total = args.total_timeout - (time.monotonic() - t0_all)
         if rem_total <= 5:
             timed_out = True
             break
         leg_timeout = min(args.timeout, int(rem_total))
-        last_msg_path = out_path.with_suffix(out_path.suffix + f".attempt{leg_idx}.raw")
+        last_msg_path = raw_dir / f"attempt{leg_idx}.raw"
         raw_files.append(last_msg_path)
 
         use_resume = manual_resume or (leg_idx > 0 and bool(thread_id))
@@ -479,6 +615,7 @@ def main(argv: list[str] | None = None) -> int:
                 no_subagents=not args.allow_codex_subagents,
                 ephemeral=bool(args.ephemeral),
                 allow_read_tools=bool(args.allow_read_tools),
+                unsafe_bypass_sandbox=bool(args.unsafe_bypass_sandbox),
                 schema_abs=schema_abs,
                 workdir=args.workdir,
             )
@@ -496,6 +633,7 @@ def main(argv: list[str] | None = None) -> int:
                 service_tier=tier,
                 ignore_user_config=not args.use_user_config,
                 allow_read_tools=bool(args.allow_read_tools),
+                unsafe_bypass_sandbox=bool(args.unsafe_bypass_sandbox),
                 schema_abs=schema_abs,
             )
             if leg_idx == 0 and manual_resume:
@@ -524,14 +662,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         try:
-            proc = subprocess.run(
+            proc = _run_subprocess_with_cleanup(
                 cmd,
                 env=env,
-                input=leg_prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
+                input_text=leg_prompt,
                 timeout=leg_timeout,
             )
             last_stdout = proc.stdout or ""
@@ -566,8 +700,16 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 break
 
-            if net_retries_used < args.net_retries and is_transient_error(last_stderr, last_stdout):
-                delay = compute_backoff_s(net_retries_used + 1)
+            # Only re-exec without thread_id on definitive pre-send failures;
+            # known thread_id may resume on any transient error.
+            eligible_retry = (
+                is_transient_error(last_stderr, last_stdout)
+                if thread_id
+                else is_definitive_pre_send_error(last_stderr, last_stdout)
+            )
+            if net_retries_used < args.net_retries and eligible_retry:
+                retry_after = parse_retry_after_s(last_stderr + "\n" + last_stdout)
+                delay = retry_after if retry_after is not None else compute_backoff_s(net_retries_used + 1)
                 rem_after = args.total_timeout - (time.monotonic() - t0_all)
                 if rem_after > delay + 5:
                     net_retries_used += 1
@@ -597,7 +739,7 @@ def main(argv: list[str] | None = None) -> int:
                 resumes_used += 1
                 retry_reason = "timeout"
                 leg_idx += 1
-            elif net_retries_used < args.net_retries:
+            elif args.retry_ambiguous_timeout and net_retries_used < args.net_retries:
                 delay = compute_backoff_s(net_retries_used + 1)
                 rem_after = args.total_timeout - (time.monotonic() - t0_all)
                 if rem_after <= delay + 5:
@@ -609,88 +751,84 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 break
 
-    elapsed = time.monotonic() - t0_all
-    if cum_in_tokens > 0 or cum_out_tokens > 0:
-        tokens = f"in={cum_in_tokens},out={cum_out_tokens}"
-    elif fallback_token_str:
-        tokens = fallback_token_str
-    else:
-        tokens = "?"
+      elapsed = time.monotonic() - t0_all
+      if cum_in_tokens > 0 or cum_out_tokens > 0:
+          tokens = f"in={cum_in_tokens},out={cum_out_tokens}"
+      elif fallback_token_str:
+          tokens = fallback_token_str
+      else:
+          tokens = "?"
 
-    content = ""
-    if not timed_out and last_msg_path.is_file():
-        content = redact(last_msg_path.read_text(encoding="utf-8", errors="replace")).replace("\r\n", "\n")
-    content_bytes = content.encode("utf-8") if content else b""
+      content = ""
+      if not timed_out and last_msg_path.is_file():
+          content = redact(last_msg_path.read_text(encoding="utf-8", errors="replace")).replace("\r\n", "\n")
+      content_bytes = content.encode("utf-8") if content else b""
 
-    schema_ok, schema_err = (True, "")
-    if content.strip() and args.output_schema:
-        schema_ok, schema_err = validate_json_output_if_schema(content, args.output_schema)
-        if not schema_ok and proc_rc == 0:
-            proc_rc = 2
+      schema_ok, schema_err = (True, "")
+      if content.strip() and args.output_schema:
+          schema_ok, schema_err = validate_json_output_if_schema(content, args.output_schema)
+          if not schema_ok and proc_rc == 0:
+              proc_rc = 2
 
-    output_sha256 = hashlib.sha256(content_bytes).hexdigest() if content_bytes else None
-    meta = {
-        "call_id": call_id,
-        "role": args.role,
-        "model": args.model,
-        "effort": args.effort,
-        "service_tier": tier or "default",
-        "ignore_user_config": not args.use_user_config,
-        "no_read_memories": not args.allow_codex_memories,
-        "no_subagents": not args.allow_codex_subagents,
-        "allow_read_tools": bool(args.allow_read_tools),
-        "output_schema": args.output_schema or None,
-        "schema_valid": schema_ok,
-        "schema_error": schema_err or None,
-        "tool_calls_count": total_tool_calls,
-        "thread_id": thread_id or None,
-        "resumes_used": resumes_used,
-        "net_retries_used": net_retries_used,
-        "elapsed_s": round(elapsed, 1),
-        "tokens": tokens,
-        "prompt_sha256": prompt_sha256,
-        "input_sha256": input_sha256,
-        "output_sha256": output_sha256,
-        "output_bytes": len(content_bytes),
-        "timed_out": timed_out,
-        "rc": 124 if timed_out else proc_rc,
-    }
+      output_sha256 = hashlib.sha256(content_bytes).hexdigest() if content_bytes else None
+      meta = {
+          "call_id": call_id,
+          "role": args.role,
+          "model": args.model,
+          "effort": args.effort,
+          "service_tier": tier or "default",
+          "ignore_user_config": not args.use_user_config,
+          "no_read_memories": not args.allow_codex_memories,
+          "no_subagents": not args.allow_codex_subagents,
+          "allow_read_tools": bool(args.allow_read_tools),
+          "unsafe_bypass_sandbox": bool(args.unsafe_bypass_sandbox),
+          "output_schema": args.output_schema or None,
+          "schema_valid": schema_ok,
+          "schema_error": schema_err or None,
+          "tool_calls_count": total_tool_calls,
+          "thread_id": thread_id or None,
+          "resumes_used": resumes_used,
+          "net_retries_used": net_retries_used,
+          "elapsed_s": round(elapsed, 1),
+          "tokens": tokens,
+          "prompt_sha256": prompt_sha256,
+          "input_sha256": input_sha256,
+          "output_sha256": output_sha256,
+          "output_bytes": len(content_bytes),
+          "timed_out": timed_out,
+          "rc": 124 if timed_out else proc_rc,
+      }
 
-    if timed_out:
-        atomic_write_text(meta_path, json.dumps(meta, indent=2))
-        print(
-            f"STATUS=TIMEOUT role={args.role} model={args.model} effort={args.effort} tier={tier or 'default'} "
-            f"elapsed={elapsed:.1f}s resumes={resumes_used} net_retries={net_retries_used} "
-            f"thread_id={thread_id or 'none'}"
-        )
-        return 124
+      if timed_out:
+          atomic_write_text(meta_path, json.dumps(meta, indent=2))
+          print(
+              f"STATUS=TIMEOUT role={args.role} model={args.model} effort={args.effort} tier={tier or 'default'} "
+              f"elapsed={elapsed:.1f}s resumes={resumes_used} net_retries={net_retries_used} "
+              f"thread_id={thread_id or 'none'}"
+          )
+          return 124
 
-    if proc_rc != 0 or not content.strip():
-        atomic_write_text(meta_path, json.dumps(meta, indent=2))
-        err_tail = redact((last_stderr or last_stdout)[-400:]).replace("\n", " | ")
-        print(
-            f"STATUS=ERROR rc={proc_rc} role={args.role} model={args.model} effort={args.effort} "
-            f"tier={tier or 'default'} elapsed={elapsed:.1f}s resumes={resumes_used} "
-            f"net_retries={net_retries_used} thread_id={thread_id or 'none'} tokens={tokens} err={err_tail}"
-        )
-        return proc_rc if proc_rc != 0 else 1
+      if proc_rc != 0 or not content.strip():
+          atomic_write_text(meta_path, json.dumps(meta, indent=2))
+          err_tail = redact((last_stderr or last_stdout)[-400:]).replace("\n", " | ")
+          print(
+              f"STATUS=ERROR rc={proc_rc} role={args.role} model={args.model} effort={args.effort} "
+              f"tier={tier or 'default'} elapsed={elapsed:.1f}s resumes={resumes_used} "
+              f"net_retries={net_retries_used} thread_id={thread_id or 'none'} tokens={tokens} err={err_tail}"
+          )
+          return proc_rc if proc_rc != 0 else 1
 
-    atomic_write_bytes(out_path, content_bytes)
-    atomic_write_text(meta_path, json.dumps(meta, indent=2))
-    if not args.keep_raw:
-        for rf in raw_files:
-            try:
-                if rf.is_file():
-                    rf.unlink()
-            except OSError:
-                pass
-
-    print(
-        f"STATUS=OK role={args.role} model={args.model} effort={args.effort} tier={tier or 'default'} "
-        f"elapsed={elapsed:.1f}s resumes={resumes_used} net_retries={net_retries_used} "
-        f"thread_id={thread_id or 'none'} tokens={tokens} bytes={len(content_bytes)} output={out_path}"
-    )
-    return 0
+      atomic_write_bytes(out_path, content_bytes)
+      atomic_write_text(meta_path, json.dumps(meta, indent=2))
+      print(
+          f"STATUS=OK role={args.role} model={args.model} effort={args.effort} tier={tier or 'default'} "
+          f"elapsed={elapsed:.1f}s resumes={resumes_used} net_retries={net_retries_used} "
+          f"thread_id={thread_id or 'none'} tokens={tokens} bytes={len(content_bytes)} output={out_path}"
+      )
+      return 0
+    finally:
+        if raw_dir_obj is not None:
+            raw_dir_obj.cleanup()
 
 
 if __name__ == "__main__":

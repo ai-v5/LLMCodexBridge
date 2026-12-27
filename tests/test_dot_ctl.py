@@ -385,6 +385,27 @@ class DotCtlTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_is_loopback_strict_hostname(self) -> None:
+        self.assertTrue(dot_ctl._is_loopback("http://127.0.0.1:8766/v1"))
+        self.assertTrue(dot_ctl._is_loopback("http://localhost:8766"))
+        self.assertTrue(dot_ctl._is_loopback("http://[::1]:8766"))
+        self.assertFalse(dot_ctl._is_loopback("http://127.0.0.1.evil.example/v1"))
+        self.assertFalse(dot_ctl._is_loopback("http://localhost.evil.example/v1"))
+
+    def test_redirect_handler_blocks_cross_origin_auth_and_downgrade(self) -> None:
+        import urllib.error
+        import urllib.request
+
+        h = dot_ctl._SafeRedirectHandler()
+        req = urllib.request.Request(
+            "https://api.example/v1/chat",
+            headers={"Authorization": "Bearer dummy-test"},
+        )
+        with self.assertRaises(urllib.error.HTTPError):
+            h.redirect_request(req, None, 302, "Found", {}, "https://evil.example/steal")
+        with self.assertRaises(urllib.error.HTTPError):
+            h.redirect_request(req, None, 302, "Found", {}, "http://api.example/v1/chat")
+
 
 if __name__ == "__main__":
     unittest.main()

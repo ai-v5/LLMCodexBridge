@@ -21,7 +21,8 @@ Lightweight, sanitized, zero-dependency Agent Skills and CLI helpers for local *
    - `doctor`：检测 Python `>= 3.11`、`dots-bridge` CLI、`cloudflared` / `ngrok`、本地代理与环境变量存在性（**不打印任何敏感值**）
    - `init-config`：生成仅含占位符的脱敏配置模板
    - `check-config`：扫描配置文件中疑似泄露的密钥（仅输出行号与键名，不回显值）
-   - `chat`：调用 `dots-bridge` 暴露的 OpenAI 兼容 `/v1/chat/completions` 接口（回环地址自动绕过代理，远程地址走代理，响应自动脱敏）
+   - `chat`：调用 `dots-bridge` 暴露的 OpenAI 兼容 `/v1/chat/completions` 接口（严格校验回环 host 并显式 `ProxyHandler({})` 直连、阻止带认证头的跨域重定向、全链路绝对超时、响应递归脱敏）
+   - `tui_dot.py`（实验性 Windows ConPTY 零隧道方案）：复用本机已登录 Codex CLI 的 `--no-daemon --enable tui_dots` / `/dot` 派发任务并仅抽取新回复（不回显无关历史）
 
 ---
 
