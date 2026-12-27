@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import ipaddress
 import json
 import os
 import shutil
@@ -21,7 +22,7 @@ import urllib.request
 from pathlib import Path
 
 from .proxy import detect_proxy
-from .sanitize import contains_secret, redact
+from .sanitize import contains_secret, redact, redact_obj, sanitize_proxy_url
 
 DEFAULT_API_KEY_ENV = "DOTS_BRIDGE_API_KEY"
 DEFAULT_OWNER_KEY_ENV = "DOTS_BRIDGE_OWNER_KEY"
@@ -46,22 +47,60 @@ api_key = "REPLACE_WITH_LOCAL_API_KEY"
 """
 
 
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block cross-origin redirects when requests carry Authorization headers or downgrade HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        old = urllib.parse.urlsplit(req.full_url)
+        new = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        if old.scheme.lower() == "https" and new.scheme.lower() != "https":
+            raise urllib.error.HTTPError(newurl, code, "refusing HTTPS-to-HTTP redirect", headers, fp)
+        old_origin = (old.scheme.lower(), (old.hostname or "").lower(), old.port)
+        new_origin = (new.scheme.lower(), (new.hostname or "").lower(), new.port)
+        if old_origin != new_origin and req.has_header("Authorization"):
+            raise urllib.error.HTTPError(newurl, code, "refusing cross-origin redirect with Authorization header", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _build_opener(proxy: str | None) -> urllib.request.OpenerDirector:
     if proxy:
         return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
+            _SafeRedirectHandler(),
         )
-    return urllib.request.build_opener()
+    # Explicit empty mapping prevents inheriting OS/environment proxies on loopback calls.
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _SafeRedirectHandler(),
+    )
 
 
 def _is_loopback(url: str) -> bool:
-    low = url.lower()
-    return (
-        low.startswith("http://127.0.0.1")
-        or low.startswith("http://localhost")
-        or low.startswith("https://127.0.0.1")
-        or low.startswith("https://localhost")
-    )
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").strip().lower()
+        if not host:
+            return False
+        if host == "localhost":
+            return True
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_retry_after_header(headers: object, *, max_s: float = 30.0) -> float | None:
+    if headers is None:
+        return None
+    val = None
+    getter = getattr(headers, "get", None)
+    if callable(getter):
+        val = getter("Retry-After")
+    if not val:
+        return None
+    try:
+        return min(max_s, max(0.2, float(str(val).strip())))
+    except ValueError:
+        return None
 
 
 RETRYABLE_HTTP_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -169,7 +208,7 @@ def _open_and_read_attempt(
     req_timeout: float,
     per_read_timeout: float,
     deadline: float,
-) -> tuple[str, int, str, str]:
+) -> tuple[str, int, str, str, float | None]:
     """Execute one HTTP open+read inside a daemon thread bounded by `deadline`.
 
     Returns `(kind, status_code, body_text, reason)` where `kind` is one of:
@@ -187,7 +226,7 @@ def _open_and_read_attempt(
                     deadline,
                     per_read_timeout=per_read_timeout,
                 ).decode("utf-8", errors="replace")
-                result["value"] = ("ok", int(resp.status), raw, "")
+                result["value"] = ("ok", int(resp.status), raw, "", None)
             finally:
                 try:
                     resp.close()
@@ -195,12 +234,13 @@ def _open_and_read_attempt(
                     pass
         except urllib.error.HTTPError as exc:
             code = int(exc.code)
+            retry_after = _parse_retry_after_header(exc.headers)
             raw = _safe_read_http_error(exc, deadline, per_read_timeout=per_read_timeout)
-            result["value"] = ("http_error", code, raw, str(exc.reason))
+            result["value"] = ("http_error", code, raw, str(exc.reason), retry_after)
         except ValueError as exc:
-            result["value"] = ("value_error", 0, "", str(exc))
+            result["value"] = ("value_error", 0, "", str(exc), None)
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as exc:
-            result["value"] = ("transport_error", 0, "", str(exc))
+            result["value"] = ("transport_error", 0, "", str(exc), None)
         finally:
             done.set()
 
@@ -210,8 +250,8 @@ def _open_and_read_attempt(
     if not done.wait(timeout=remaining):
         # Do not call close() on the main thread: BufferedReader may hold its lock
         # inside a blocking worker read. The daemon worker closes the response in finally.
-        return ("transport_error", 0, "", "total timeout budget exhausted")
-    return result.get("value", ("transport_error", 0, "", "request failed"))  # type: ignore[return-value]
+        return ("transport_error", 0, "", "total timeout budget exhausted", None)
+    return result.get("value", ("transport_error", 0, "", "request failed", None))  # type: ignore[return-value]
 
 
 def _http_json(
@@ -234,6 +274,9 @@ def _http_json(
         headers["Authorization"] = f"Bearer {api_key}"
 
     effective_proxy = None if _is_loopback(url) else proxy
+    parsed_url = urllib.parse.urlsplit(url)
+    if api_key and parsed_url.scheme.lower() == "http" and not _is_loopback(url):
+        return 0, {"error": "refusing to send Bearer token over non-loopback HTTP"}, 0
     opener = _build_opener(effective_proxy)
     retries_used = 0
     deadline = time.monotonic() + (total_timeout if total_timeout is not None else max(timeout, 1) * (net_retries + 1))
@@ -244,7 +287,7 @@ def _http_json(
             return 0, {"error": "total timeout budget exhausted"}, retries_used
         req_timeout = min(float(timeout), remaining)
         req = urllib.request.Request(url, data=body, headers=headers, method=method.upper())
-        kind, code, raw, reason = _open_and_read_attempt(
+        kind, code, raw, reason, retry_after = _open_and_read_attempt(
             opener,
             req,
             req_timeout=req_timeout,
@@ -259,7 +302,7 @@ def _http_json(
             return code, data, retries_used
         if kind == "http_error":
             if code in RETRYABLE_HTTP_STATUS and retries_used < net_retries:
-                delay = min(30.0, backoff_base_s * (2 ** retries_used))
+                delay = retry_after if retry_after is not None else min(30.0, backoff_base_s * (2 ** retries_used))
                 if deadline - time.monotonic() > delay + 0.1:
                     retries_used += 1
                     time.sleep(delay)
@@ -301,7 +344,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             "cloudflared": cloudflared or "not_installed",
             "ngrok": ngrok or "not_installed",
         },
-        "proxy": proxy or "none",
+        "proxy": sanitize_proxy_url(proxy),
         "env_present": env_status,
         "notes": [
             "OpenAI Dots MCP Events requires a public HTTPS URL (e.g. cloudflared or ngrok) pointing to local port 8765.",
@@ -402,6 +445,13 @@ def cmd_chat(args: argparse.Namespace) -> int:
         "stream": False,
         "messages": [{"role": "user", "content": prompt_text}],
     }
+    if args.net_retries > 0 and not args.allow_non_idempotent_retry:
+        print(
+            "ERROR: --net-retries > 0 on POST requires --allow-non-idempotent-retry "
+            "(confirm your bridge deduplicates retries or accepts duplicate submissions).",
+            file=sys.stderr,
+        )
+        return 2
     status, data, retries_used = _http_json(
         "POST",
         endpoint,
@@ -412,7 +462,7 @@ def cmd_chat(args: argparse.Namespace) -> int:
         total_timeout=args.total_timeout,
         net_retries=args.net_retries,
     )
-    safe_json = redact(json.dumps(data, ensure_ascii=False, indent=2))
+    safe_json = json.dumps(redact_obj(data), ensure_ascii=False, indent=2)
     if args.output:
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -458,7 +508,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--net-retries",
         type=int,
         default=0,
-        help="Opt-in transient HTTP/network retries for POST (default: 0 to avoid duplicate submission unless bridge is idempotent)",
+        help="Opt-in transient HTTP/network retries for POST (default: 0; requires --allow-non-idempotent-retry)",
+    )
+    p_chat.add_argument(
+        "--allow-non-idempotent-retry",
+        action="store_true",
+        help="Explicitly allow retrying non-idempotent POST requests when --net-retries > 0",
     )
     p_chat.add_argument("--proxy", default="", help="Optional explicit HTTP/HTTPS proxy URL (bypassed for loopback)")
     p_chat.set_defaults(func=cmd_chat)

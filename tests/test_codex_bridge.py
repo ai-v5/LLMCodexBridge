@@ -116,6 +116,33 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertFalse(is_transient_error("unsupported websocket configuration"))
         self.assertFalse(is_transient_error("processed 500 items successfully"))
         self.assertFalse(is_transient_error("syntax error in prompt"))
+        self.assertFalse(codex_runner.is_definitive_pre_send_error("HTTP 429 rate limit exceeded"))
+        self.assertFalse(codex_runner.is_definitive_pre_send_error("TLS handshake failed"))
+        self.assertTrue(codex_runner.is_definitive_pre_send_error("ECONNREFUSED"))
+
+    def test_error_tail_redacts_full_pem_before_slicing(self) -> None:
+        hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        ftr = "-----END " + "PRIVATE KEY-----"
+        body = "MIIE" + "Z" * 500
+        stderr = f"fatal: {hdr}\n{body}\n{ftr}"
+        out_file_path = None
+        with tempfile.TemporaryDirectory() as td:
+            out_file_path = Path(td) / "out.md"
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(
+                    codex_runner,
+                    "_run_subprocess_with_cleanup",
+                    return_value=MagicMock(returncode=1, stdout="", stderr=stderr),
+                ),
+                patch("builtins.print") as mock_print,
+            ):
+                rc = codex_runner.main(["--prompt", "hi", "--output", str(out_file_path), "--net-retries", "2"])
+                printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list)
+            self.assertEqual(rc, 1)
+            self.assertNotIn("ZZZZZZ", printed)
+            self.assertIn("[REDACTED]", printed)
 
     def test_compute_backoff_exponential_and_capped(self) -> None:
         self.assertEqual(compute_backoff_s(1, base_s=5.0, max_s=30.0, jitter=False), 5.0)
@@ -125,7 +152,35 @@ class CodexBridgeTests(unittest.TestCase):
         val = compute_backoff_s(4, base_s=5.0, max_s=30.0, jitter=True)
         self.assertLessEqual(val, 30.0)
 
-    def test_pre_thread_timeout_retries_with_fresh_exec(self) -> None:
+    def test_pre_thread_timeout_does_not_retry_by_default(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_file = Path(td) / "out.md"
+            calls = 0
+
+            def fake_run(cmd, **kwargs):
+                nonlocal calls
+                calls += 1
+                raise subprocess.TimeoutExpired(cmd=cmd, timeout=1, output="", stderr="")
+
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(codex_runner, "_run_subprocess_with_cleanup", side_effect=fake_run),
+            ):
+                rc = codex_runner.main([
+                    "--prompt", "hi",
+                    "--output", str(out_file),
+                    "--net-retries", "2",
+                    "--auto-resume", "1",
+                    "--timeout", "30",
+                    "--total-timeout", "120",
+                ])
+            self.assertEqual(rc, 124)
+            self.assertEqual(calls, 1)
+            meta = json.loads(out_file.with_suffix(".md.meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["net_retries_used"], 0)
+
+    def test_pre_thread_timeout_retries_when_opted_in(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             out_file = Path(td) / "out.md"
             calls: list[list[str]] = []
@@ -145,12 +200,13 @@ class CodexBridgeTests(unittest.TestCase):
             with (
                 patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
                 patch.object(codex_runner, "detect_proxy", return_value=None),
-                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+                patch.object(codex_runner, "_run_subprocess_with_cleanup", side_effect=fake_run),
                 patch.object(codex_runner.time, "sleep"),
             ):
                 rc = codex_runner.main([
                     "--prompt", "hi",
                     "--output", str(out_file),
+                    "--retry-ambiguous-timeout",
                     "--net-retries", "1",
                     "--auto-resume", "1",
                     "--timeout", "30",
@@ -176,12 +232,13 @@ class CodexBridgeTests(unittest.TestCase):
             with (
                 patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
                 patch.object(codex_runner, "detect_proxy", return_value=None),
-                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+                patch.object(codex_runner, "_run_subprocess_with_cleanup", side_effect=fake_run),
                 patch.object(codex_runner, "compute_backoff_s", return_value=10.0),
             ):
                 rc = codex_runner.main([
                     "--prompt", "hi",
                     "--output", str(out_file),
+                    "--retry-ambiguous-timeout",
                     "--net-retries", "2",
                     "--auto-resume", "0",
                     "--timeout", "6",
@@ -215,7 +272,7 @@ class CodexBridgeTests(unittest.TestCase):
             with (
                 patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
                 patch.object(codex_runner, "detect_proxy", return_value=None),
-                patch.object(codex_runner.subprocess, "run", side_effect=fake_run),
+                patch.object(codex_runner, "_run_subprocess_with_cleanup", side_effect=fake_run),
             ):
                 rc = codex_runner.main([
                     "--prompt", "audit",
@@ -231,15 +288,51 @@ class CodexBridgeTests(unittest.TestCase):
             self.assertEqual(meta["resumes_used"], 1)
             self.assertTrue(meta["schema_valid"])
 
+    def test_allow_read_tools_keeps_readonly_sandbox(self) -> None:
+        cmd = build_exec_cmd(
+            "codex",
+            model="gpt-6.3-astra",
+            effort="high",
+            output_raw_path=Path("/tmp/a.raw"),
+            service_tier="fast",
+            ignore_user_config=True,
+            no_read_memories=True,
+            no_subagents=True,
+            ephemeral=False,
+            allow_read_tools=True,
+            schema_abs="",
+            workdir=None,
+        )
+        self.assertIn("--sandbox", cmd)
+        self.assertIn("read-only", cmd)
+        self.assertNotIn("--dangerously-bypass-approvals-and-sandbox", cmd)
+
     def test_validate_json_output_schema(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sp = Path(td) / "s.json"
-            sp.write_text(json.dumps({"required": ["verdict", "summary"]}), encoding="utf-8")
+            sp.write_text(
+                json.dumps({
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["verdict", "summary"],
+                    "properties": {
+                        "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
+                        "summary": {"type": "string"},
+                    },
+                }),
+                encoding="utf-8",
+            )
             ok, _ = validate_json_output_if_schema('{"verdict":"PASS","summary":"ok"}', str(sp))
             self.assertTrue(ok)
             bad, err = validate_json_output_if_schema('{"verdict":"PASS"}', str(sp))
             self.assertFalse(bad)
             self.assertIn("summary", err)
+            bad_enum, _ = validate_json_output_if_schema('{"verdict":"MAYBE","summary":"ok"}', str(sp))
+            self.assertFalse(bad_enum)
+            bad_extra, _ = validate_json_output_if_schema('{"verdict":"PASS","summary":"ok","extra":1}', str(sp))
+            self.assertFalse(bad_extra)
+            bad_file, _ = validate_json_output_if_schema('{"verdict":"PASS","summary":"ok"}', str(Path(td) / "missing.json"))
+            self.assertFalse(bad_file)
 
 
 if __name__ == "__main__":
