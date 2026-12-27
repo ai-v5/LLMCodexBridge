@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+
+# Secrets & local runtime state
+.env
+.env.*
+*.pem
+*.key
+*.token
+bridge.toml
+.data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.attempt*.raw
+*.meta.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

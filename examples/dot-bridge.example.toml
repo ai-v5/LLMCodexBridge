@@ -1,0 +1,16 @@
+# Sanitized template for `uezo/dots-bridge`.
+# Copy outside version control (e.g. `bridge.toml`) and keep real secrets in env vars.
+#
+# Recommended env vars:
+#   DOTS_BRIDGE_OWNER_KEY
+#   DOTS_BRIDGE_API_KEY
+#   DOTS_BRIDGE_STORAGE_KEY
+
+public_url = "https://your-tunnel-domain.example"
+listen_host = "127.0.0.1"
+listen_port = 8765
+openai_compat_port = 8766
+data_dir = ".data"
+
+owner_key = "REPLACE_WITH_LOCAL_OWNER_KEY"
+api_key = "REPLACE_WITH_LOCAL_API_KEY"
