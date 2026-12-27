@@ -283,41 +283,54 @@ def run_tui_dot(
         send(b"\r")
 
         t0 = time.monotonic()
-        last_len = 0
+        last_reply = ""
         stable_since: float | None = None
         saw_dot = False
+        saw_idle = False
         settled = False
         while time.monotonic() - t0 < float(wait_seconds):
             time.sleep(3.0)
             with lock:
                 cur_raw = b"".join(chunks[send_mark:]).decode("utf-8", errors="replace")
             cur_clean = strip_tui_noise(cur_raw)
-            if nonce in cur_clean:
-                after_nonce = cur_clean[cur_clean.rfind(nonce) + len(nonce) :]
-                if re.search(r"\d{2}:\d{2}\s+dot\s*│", after_nonce):
-                    saw_dot = True
-            working = "Dot · working" in cur_clean[-400:] or "Dot·working" in cur_clean[-400:]
-            if saw_dot and not working and len(cur_raw) == last_len:
+            cur_reply = extract_latest_dot_reply(cur_clean, marker=nonce)
+            if cur_reply:
+                saw_dot = True
+            tail = cur_clean[-400:].replace(" ", "")
+            is_working = "Dot·working" in tail
+            saw_idle = ("Dot·idle" in tail) and not is_working
+            if saw_dot and saw_idle and cur_reply == last_reply:
                 if stable_since is None:
                     stable_since = time.monotonic()
                 elif time.monotonic() - stable_since >= float(settle_seconds):
                     settled = True
                     break
             else:
-                last_len = len(cur_raw)
+                last_reply = cur_reply
                 stable_since = None
 
         final_clean = get_clean(send_mark)
         reply = extract_latest_dot_reply(final_clean, marker=nonce)
         elapsed = round(time.monotonic() - t0, 1)
-        if not settled or not saw_dot or not reply:
+        if not saw_dot or not reply:
             return 124, {
                 "status": "TIMEOUT",
+                "completion_confirmed": False,
                 "elapsed_s": elapsed,
-                "error": "timed out before Dot reply settled for this request nonce",
+                "error": "timed out waiting for a Dot reply matching this request nonce",
+            }
+        if not settled or not saw_idle:
+            return 3, {
+                "status": "UNCONFIRMED",
+                "completion_confirmed": False,
+                "elapsed_s": elapsed,
+                "nonce": nonce,
+                "reply": reply,
+                "error": "Dot reply seen but explicit idle completion state was not confirmed before deadline",
             }
         return 0, {
             "status": "OK",
+            "completion_confirmed": True,
             "elapsed_s": elapsed,
             "nonce": nonce,
             "reply": reply,

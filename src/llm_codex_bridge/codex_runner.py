@@ -509,6 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--allow-read-tools", action="store_true", help="Allow Codex to read local files inside --sandbox read-only")
     ap.add_argument("--unsafe-bypass-sandbox", action="store_true", help="Explicitly pass --dangerously-bypass-approvals-and-sandbox (NOT enabled by --allow-read-tools)")
     ap.add_argument("--retry-ambiguous-timeout", action="store_true", help="Allow re-running fresh exec on pre-thread_id timeout (may duplicate accepted work)")
+    ap.add_argument("--allow-unsafe-reexec", action="store_true", help="Allow re-running fresh exec on pre-thread_id errors even without a confirmed thread_id")
     ap.add_argument("--allow-codex-memories", action="store_true", help="Allow Codex to read saved memories (default passes --no-read-memories)")
     ap.add_argument("--allow-codex-subagents", action="store_true", help="Allow Codex to spawn subagents (default passes --no-subagents)")
     ap.add_argument("--ephemeral", action="store_true", help="Disable session persistence (disables resume)")
@@ -709,12 +710,12 @@ def main(argv: list[str] | None = None) -> int:
                     continue
                 break
 
-            # Only re-exec without thread_id on definitive pre-send failures;
-            # known thread_id may resume on any transient error.
+            # Known thread_id can safely resume on transient errors.
+            # Without thread_id, never re-exec unless explicitly opted in via --allow-unsafe-reexec.
             eligible_retry = (
                 is_transient_error(last_stderr, last_stdout)
                 if thread_id
-                else is_definitive_pre_send_error(last_stderr, last_stdout)
+                else (args.allow_unsafe_reexec and is_definitive_pre_send_error(last_stderr, last_stdout))
             )
             if net_retries_used < args.net_retries and eligible_retry:
                 retry_after = parse_retry_after_s(last_stderr + "\n" + last_stdout)
@@ -819,7 +820,7 @@ def main(argv: list[str] | None = None) -> int:
 
       if proc_rc != 0 or not content.strip():
           atomic_write_text(meta_path, json.dumps(meta, indent=2))
-          err_tail = redact((last_stderr or last_stdout)[-400:]).replace("\n", " | ")
+          err_tail = redact(last_stderr or last_stdout)[-400:].replace("\n", " | ")
           print(
               f"STATUS=ERROR rc={proc_rc} role={args.role} model={args.model} effort={args.effort} "
               f"tier={tier or 'default'} elapsed={elapsed:.1f}s resumes={resumes_used} "

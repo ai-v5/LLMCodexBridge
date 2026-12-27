@@ -445,6 +445,13 @@ def cmd_chat(args: argparse.Namespace) -> int:
         "stream": False,
         "messages": [{"role": "user", "content": prompt_text}],
     }
+    if args.net_retries > 0 and not args.allow_non_idempotent_retry:
+        print(
+            "ERROR: --net-retries > 0 on POST requires --allow-non-idempotent-retry "
+            "(confirm your bridge deduplicates retries or accepts duplicate submissions).",
+            file=sys.stderr,
+        )
+        return 2
     status, data, retries_used = _http_json(
         "POST",
         endpoint,
@@ -501,7 +508,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--net-retries",
         type=int,
         default=0,
-        help="Opt-in transient HTTP/network retries for POST (default: 0 to avoid duplicate submission unless bridge is idempotent)",
+        help="Opt-in transient HTTP/network retries for POST (default: 0; requires --allow-non-idempotent-retry)",
+    )
+    p_chat.add_argument(
+        "--allow-non-idempotent-retry",
+        action="store_true",
+        help="Explicitly allow retrying non-idempotent POST requests when --net-retries > 0",
     )
     p_chat.add_argument("--proxy", default="", help="Optional explicit HTTP/HTTPS proxy URL (bypassed for loopback)")
     p_chat.set_defaults(func=cmd_chat)

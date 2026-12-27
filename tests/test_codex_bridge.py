@@ -120,6 +120,30 @@ class CodexBridgeTests(unittest.TestCase):
         self.assertFalse(codex_runner.is_definitive_pre_send_error("TLS handshake failed"))
         self.assertTrue(codex_runner.is_definitive_pre_send_error("ECONNREFUSED"))
 
+    def test_error_tail_redacts_full_pem_before_slicing(self) -> None:
+        hdr = "-----BEGIN " + "PRIVATE KEY-----"
+        ftr = "-----END " + "PRIVATE KEY-----"
+        body = "MIIE" + "Z" * 500
+        stderr = f"fatal: {hdr}\n{body}\n{ftr}"
+        out_file_path = None
+        with tempfile.TemporaryDirectory() as td:
+            out_file_path = Path(td) / "out.md"
+            with (
+                patch.object(codex_runner, "discover_codex_exe", return_value="codex"),
+                patch.object(codex_runner, "detect_proxy", return_value=None),
+                patch.object(
+                    codex_runner,
+                    "_run_subprocess_with_cleanup",
+                    return_value=MagicMock(returncode=1, stdout="", stderr=stderr),
+                ),
+                patch("builtins.print") as mock_print,
+            ):
+                rc = codex_runner.main(["--prompt", "hi", "--output", str(out_file_path), "--net-retries", "2"])
+                printed = "\n".join(str(c.args[0]) for c in mock_print.call_args_list)
+            self.assertEqual(rc, 1)
+            self.assertNotIn("ZZZZZZ", printed)
+            self.assertIn("[REDACTED]", printed)
+
     def test_compute_backoff_exponential_and_capped(self) -> None:
         self.assertEqual(compute_backoff_s(1, base_s=5.0, max_s=30.0, jitter=False), 5.0)
         self.assertEqual(compute_backoff_s(2, base_s=5.0, max_s=30.0, jitter=False), 10.0)

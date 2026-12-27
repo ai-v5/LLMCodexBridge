@@ -152,6 +152,7 @@ class DotCtlTests(unittest.TestCase):
                         "ping",
                         "--net-retries",
                         "2",
+                        "--allow-non-idempotent-retry",
                         "--output",
                         str(out_file),
                     ])
@@ -417,6 +418,18 @@ class DotCtlTests(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(retries, 0)
         self.assertIn("non-loopback HTTP", str(data.get("error", "")))
+
+    def test_chat_refuses_net_retries_without_explicit_opt_in(self) -> None:
+        rc = dot_ctl.main([
+            "chat",
+            "--api-url",
+            "http://127.0.0.1:8766",
+            "--prompt",
+            "ping",
+            "--net-retries",
+            "2",
+        ])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
